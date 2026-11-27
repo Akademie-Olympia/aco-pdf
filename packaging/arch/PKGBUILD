@@ -1,0 +1,33 @@
+# Native app: built from source with cargo, following the Arch Rust package guidelines.
+pkgname=aco-arch-dotfiles-pdf
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='ACO PDF: document viewer (poppler) (Rust, GTK 4)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Akademie-Olympia/aco-pdf'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'gtk4' 'libadwaita' 'poppler-glib')
+makedepends=('cargo' 'git')
+optdepends=()
+source=("aco-pdf::git+https://github.com/Akademie-Olympia/aco-pdf.git#branch=main")
+options=('!debug')
+sha256sums=('SKIP')
+
+prepare() {
+    cd aco-pdf
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd aco-pdf
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+package() {
+    cd aco-pdf
+    install -Dm755 target/release/aco-pdf "$pkgdir/usr/bin/aco-pdf"
+    install -Dm644 -t "$pkgdir/usr/share/applications" data/*.desktop
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

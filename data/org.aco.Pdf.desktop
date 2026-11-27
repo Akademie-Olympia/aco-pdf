@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PDF
+GenericName=Dokumentbetrachter
+Comment=PDF-Dokumente lesen und durchsuchen
+Exec=aco-pdf %U
+Icon=x-office-document
+Terminal=false
+Categories=Office;Viewer;GTK;
+MimeType=application/pdf;
+Keywords=PDF;Dokument;Document;Reader;
+StartupNotify=true
