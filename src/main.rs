@@ -5,9 +5,10 @@
 //! highlighted in the accent colour), open protected documents.
 
 mod poppler;
+mod thumbnails;
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -18,15 +19,27 @@ use poppler::{Document, OpenError};
 const CSS: &str = "
 .pdf-view { background: @view_bg_color; }
 .pdf-page { background: white; box-shadow: 0 2px 10px alpha(black, 0.25); }
+.pdf-pages row { padding: 8px; }
+.pdf-pages .pdf-page { border: 1px solid alpha(@window_fg_color, 0.18); }
+.pdf-pager entry { min-width: 3em; }
+.pdf-pager .dim-label { margin: 0 4px; }
 ";
 const GAP: i32 = 18;
 
 /// Search matches per page: (x, y, width, height) in points.
-type Matches = Vec<Vec<(f64, f64, f64, f64)>>;
+type Match = (f64, f64, f64, f64);
+type Matches = Vec<Vec<Match>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoomMode {
+    Width,
+    Page,
+    Manual,
+}
 const ZOOMS: &[f64] = &[0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 struct Viewer {
-    window: adw::ApplicationWindow,
+    window: glib::WeakRef<adw::ApplicationWindow>,
     title: adw::WindowTitle,
     stack: gtk::Stack,
     scroller: gtk::ScrolledWindow,
@@ -38,11 +51,18 @@ struct Viewer {
     sizes: RefCell<Vec<(f64, f64)>>,
     areas: RefCell<Vec<gtk::DrawingArea>>,
     zoom: Cell<f64>,
-    fit_width: Cell<bool>,
-    matches: Rc<RefCell<Matches>>,
-    match_pages: RefCell<Vec<usize>>,
+    zoom_mode: Cell<ZoomMode>,
+    zoom_label: gtk::Label,
+    fit_scheduled: Cell<bool>,
+    zoom_revision: Cell<u64>,
+    offsets: RefCell<Vec<f64>>,
+    page_list: gtk::StringList,
+    page_selection: gtk::SingleSelection,
+    matches: RefCell<Matches>,
+    match_positions: RefCell<Vec<(usize, usize)>>,
     match_cursor: Cell<usize>,
-    path: RefCell<Option<PathBuf>>,
+    search_result: gtk::Label,
+    search_task: RefCell<Option<glib::SourceId>>,
 }
 
 impl Viewer {
@@ -78,26 +98,35 @@ impl Viewer {
         dialog.connect_response(Some("open"), move |_, _| {
             viewer.open(&path, Some(&entry.text()))
         });
-        dialog.present(Some(&self.window));
+        dialog.present(self.window.upgrade().as_ref());
     }
 
     fn show(self: &Rc<Self>, path: &Path, document: Document) {
         let document = Rc::new(document);
-        let sizes: Vec<(f64, f64)> = (0..document.pages())
-            .filter_map(|i| document.page(i).map(|p| p.size()))
+        let sizes: Vec<_> = (0..document.pages())
+            .map(|i| document.page(i).map_or((1.0, 1.0), |page| page.size()))
             .collect();
+        if sizes.is_empty() {
+            aco_common::toast(&self.stack, "Das Dokument enthält keine Seiten.");
+            return;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let title = document.title().unwrap_or_else(|| name.clone());
+        self.title.set_title(&title);
         self.title
-            .set_title(&document.title().unwrap_or_else(|| name.clone()));
-        self.title.set_subtitle(&name);
-        self.window.set_title(Some(&name));
+            .set_subtitle(if title != name { &name } else { "" });
+        if let Some(window) = self.window.upgrade() {
+            window.set_title(Some(&name));
+        }
+        self.zoom_revision
+            .set(self.zoom_revision.get().wrapping_add(1));
         self.page_count.set_label(&format!("/ {}", sizes.len()));
         self.page_entry.set_text("1");
-        *self.path.borrow_mut() = Some(path.to_owned());
-        *self.matches.borrow_mut() = vec![Vec::new(); sizes.len()];
+        self.search.set_text("");
+        self.clear_search();
 
         while let Some(child) = self.pages_box.first_child() {
             self.pages_box.remove(&child);
@@ -108,7 +137,7 @@ impl Viewer {
                 .halign(gtk::Align::Center)
                 .css_classes(["pdf-page"])
                 .build();
-            let (document, matches) = (document.clone(), self.matches.clone());
+            let document = document.clone();
             let viewer = Rc::downgrade(self);
             area.set_draw_func(move |_, cr, _, _| {
                 let Some(viewer) = viewer.upgrade() else {
@@ -122,143 +151,276 @@ impl Viewer {
                     page.render(cr);
                 }
                 let accent = adw::StyleManager::default().accent_color_rgba();
-                cr.set_source_rgba(
-                    accent.red().into(),
-                    accent.green().into(),
-                    accent.blue().into(),
-                    0.35,
-                );
-                for &(x, y, w, h) in matches.borrow().get(index).into_iter().flatten() {
+                let positions = viewer.match_positions.borrow();
+                let current = positions.get(viewer.match_cursor.get()).copied();
+                let matches = viewer.matches.borrow();
+                for (number, &(x, y, w, h)) in matches.get(index).into_iter().flatten().enumerate()
+                {
+                    let opacity = if current == Some((index, number)) {
+                        0.64
+                    } else {
+                        0.30
+                    };
+                    cr.set_source_rgba(
+                        accent.red().into(),
+                        accent.green().into(),
+                        accent.blue().into(),
+                        opacity,
+                    );
                     cr.rectangle(x, y, w, h);
+                    let _ = cr.fill();
                 }
-                let _ = cr.fill();
             });
             self.pages_box.append(&area);
             areas.push(area);
         }
-        *self.document.borrow_mut() = Some(document);
-        *self.sizes.borrow_mut() = sizes;
-        *self.areas.borrow_mut() = areas;
+        let names: Vec<_> = (1..=sizes.len())
+            .map(|page| format!("Seite {page}"))
+            .collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        self.document.replace(Some(document));
+        self.sizes.replace(sizes);
+        self.areas.replace(areas);
+        self.page_list.splice(0, self.page_list.n_items(), &names);
         self.stack.set_visible_child_name("document");
-        // Fit the width once the window has its size.
-        let viewer = self.clone();
-        glib::idle_add_local_once(move || viewer.set_fit_width());
+        self.scroller.vadjustment().set_value(0.0);
+        self.scroller.hadjustment().set_value(0.0);
+        self.apply_zoom();
+        self.page_selection.set_selected(0);
+        self.schedule_fit();
     }
 
     fn apply_zoom(&self) {
         let zoom = self.zoom.get();
+        let mut top = f64::from(GAP);
+        let mut offsets = Vec::new();
         for (area, (w, h)) in self.areas.borrow().iter().zip(self.sizes.borrow().iter()) {
-            area.set_content_width((w * zoom) as i32);
-            area.set_content_height((h * zoom) as i32);
+            let height = (h * zoom).max(1.0) as i32;
+            offsets.push(top);
+            top += f64::from(height) + f64::from(GAP);
+            area.set_content_width((w * zoom).max(1.0) as i32);
+            area.set_content_height(height);
             area.queue_draw();
         }
+        self.offsets.replace(offsets);
+        self.zoom_label.set_label(&format!("{:.0} %", zoom * 100.0));
     }
 
-    fn set_fit_width(&self) {
-        let widest = self.sizes.borrow().iter().map(|s| s.0).fold(1.0, f64::max);
-        let available = f64::from(self.scroller.width() - 2 * GAP - 24).max(200.0);
-        self.fit_width.set(true);
-        self.zoom.set(available / widest);
+    fn set_zoom_mode(self: &Rc<Self>, mode: ZoomMode) {
+        self.zoom_mode.set(mode);
+        self.schedule_fit();
+    }
+
+    fn schedule_fit(self: &Rc<Self>) {
+        if self.zoom_mode.get() == ZoomMode::Manual
+            || self.sizes.borrow().is_empty()
+            || self.fit_scheduled.replace(true)
+        {
+            return;
+        }
+        let viewer = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(viewer) = viewer.upgrade() {
+                viewer.fit_scheduled.set(false);
+                viewer.fit_to_view();
+            }
+        });
+    }
+
+    fn fit_to_view(self: &Rc<Self>) {
+        let width = self.scroller.hadjustment().page_size() - f64::from(2 * GAP);
+        let height = self.scroller.vadjustment().page_size() - f64::from(2 * GAP);
+        if width <= 0.0 || height <= 0.0 || self.zoom_mode.get() == ZoomMode::Manual {
+            return;
+        }
+        let sizes = self.sizes.borrow();
+        let widest = sizes.iter().map(|s| s.0).fold(1.0, f64::max);
+        let tallest = sizes.iter().map(|s| s.1).fold(1.0, f64::max);
+        drop(sizes);
+        let zoom = match self.zoom_mode.get() {
+            ZoomMode::Width => width / widest,
+            ZoomMode::Page => (width / widest).min(height / tallest),
+            ZoomMode::Manual => return,
+        };
+        self.set_zoom(zoom.clamp(0.05, 4.0));
+    }
+
+    fn set_zoom(self: &Rc<Self>, zoom: f64) {
+        if (self.zoom.get() - zoom).abs() < 0.001 {
+            return;
+        }
+        let adjustment = self.scroller.vadjustment();
+        let offset = adjustment.value();
+        let page = self.page_at(offset + f64::from(GAP));
+        let page_top = self.page_offset(page).unwrap_or(offset);
+        let relative = (offset - page_top) / self.zoom.get();
+        self.zoom.set(zoom);
         self.apply_zoom();
+        let revision = self.zoom_revision.get().wrapping_add(1);
+        self.zoom_revision.set(revision);
+        // Restore the reading position after GTK lays out the resized pages.
+        let viewer = Rc::downgrade(self);
+        self.scroller.add_tick_callback(move |_, _| {
+            let (viewer, adjustment) = (viewer.clone(), adjustment.clone());
+            glib::idle_add_local_once(move || {
+                if let Some(viewer) = viewer
+                    .upgrade()
+                    .filter(|v| v.zoom_revision.get() == revision)
+                {
+                    let y = viewer.page_offset(page).unwrap_or(0.0) + relative * zoom;
+                    adjustment.set_value(y);
+                }
+            });
+            glib::ControlFlow::Break
+        });
     }
 
-    fn zoom_by(&self, direction: i32) {
+    fn zoom_by(self: &Rc<Self>, direction: i32) {
         let now = self.zoom.get();
         let next = if direction > 0 {
             ZOOMS.iter().copied().find(|z| *z > now + 0.01)
         } else {
             ZOOMS.iter().rev().copied().find(|z| *z < now - 0.01)
         };
-        if let Some(z) = next {
-            self.fit_width.set(false);
-            self.zoom.set(z);
-            self.apply_zoom();
+        if let Some(zoom) = next {
+            self.zoom_mode.set(ZoomMode::Manual);
+            self.set_zoom(zoom);
         }
     }
 
-    /// Top of page `index` in the scrolled box.
-    fn page_offset(&self, index: usize) -> f64 {
-        let zoom = self.zoom.get();
-        let above: f64 = self
-            .sizes
+    fn page_offset(&self, index: usize) -> Option<f64> {
+        self.offsets.borrow().get(index).copied()
+    }
+
+    fn page_at(&self, y: f64) -> usize {
+        self.offsets
             .borrow()
-            .iter()
-            .take(index)
-            .map(|s| s.1 * zoom + f64::from(GAP))
-            .sum();
-        above + f64::from(GAP)
+            .partition_point(|&top| top <= y)
+            .saturating_sub(1)
     }
 
     fn go_to(&self, index: usize) {
-        let count = self.sizes.borrow().len();
-        if count == 0 {
-            return;
-        }
-        let index = index.min(count - 1);
-        self.scroller
-            .vadjustment()
-            .set_value(self.page_offset(index) - f64::from(GAP) / 2.0);
-    }
-
-    /// The page at the top of the view, for the page counter.
-    fn current_page(&self) -> usize {
-        let y = self.scroller.vadjustment().value() + self.scroller.height() as f64 / 3.0;
-        let count = self.sizes.borrow().len();
-        (0..count)
-            .rev()
-            .find(|&i| self.page_offset(i) <= y)
-            .unwrap_or(0)
-    }
-
-    fn find(&self) {
-        let text = self.search.text().to_string();
-        let Some(document) = self.document.borrow().clone() else {
+        let Some(last) = self.offsets.borrow().len().checked_sub(1) else {
             return;
         };
-        let mut pages = Vec::new();
-        let mut matches = Vec::new();
-        for i in 0..document.pages() {
-            let found = if text.is_empty() {
-                Vec::new()
-            } else {
-                document.page(i).map(|p| p.find(&text)).unwrap_or_default()
-            };
-            if !found.is_empty() {
-                pages.push(i as usize);
-            }
-            matches.push(found);
+        let index = index.min(last);
+        if let Some(top) = self.page_offset(index) {
+            self.scroller.vadjustment().set_value(top - f64::from(GAP));
+            self.update_page(index);
         }
-        *self.matches.borrow_mut() = matches;
+    }
+
+    fn update_page(&self, index: usize) {
+        if !self.page_entry.has_focus() {
+            self.page_entry.set_text(&(index + 1).to_string());
+        }
+        self.page_selection.set_selected(index as u32);
+    }
+
+    fn clear_search(&self) {
+        if let Some(task) = self.search_task.take() {
+            task.remove();
+        }
+        self.matches.borrow_mut().clear();
+        self.match_positions.borrow_mut().clear();
+        self.search_result.set_label("");
+        self.redraw_matches();
+    }
+
+    fn redraw_matches(&self) {
         for area in self.areas.borrow().iter() {
             area.queue_draw();
         }
-        let count = pages.len();
-        *self.match_pages.borrow_mut() = pages;
-        self.match_cursor.set(0);
-        if !text.is_empty() {
-            if count == 0 {
-                aco_common::toast(&self.stack, "Nicht gefunden");
-            } else {
-                self.next_match(0);
+    }
+
+    fn find(self: &Rc<Self>) {
+        let text = self.search.text();
+        let Some(document) = self.document.borrow().clone() else {
+            return;
+        };
+        if text.trim().is_empty() {
+            self.clear_search();
+            return;
+        }
+        self.search_result.set_label("Suche …");
+        let mut scanned = 0;
+        let mut matches = Vec::new();
+        let viewer = Rc::downgrade(self);
+        // Let scrolling and input run between batches, including cancellation.
+        let task = glib::idle_add_local(move || {
+            let Some(viewer) = viewer.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let end = (scanned + 4).min(document.pages());
+            matches.extend((scanned..end).map(|index| {
+                document
+                    .page(index)
+                    .map(|page| page.find(&text))
+                    .unwrap_or_default()
+            }));
+            scanned = end;
+            if end < document.pages() {
+                return glib::ControlFlow::Continue;
             }
+            viewer.search_task.take();
+            viewer.show_matches(std::mem::take(&mut matches));
+            glib::ControlFlow::Break
+        });
+        self.search_task.replace(Some(task));
+    }
+
+    fn show_matches(self: &Rc<Self>, matches: Matches) {
+        let positions: Vec<_> = matches
+            .iter()
+            .enumerate()
+            .flat_map(|(page, matches)| (0..matches.len()).map(move |number| (page, number)))
+            .collect();
+        self.matches.replace(matches);
+        let empty = positions.is_empty();
+        self.match_positions.replace(positions);
+        self.match_cursor.set(0);
+        if empty {
+            self.search_result.set_label("Keine Treffer");
+            self.redraw_matches();
+        } else {
+            self.next_match(0);
         }
     }
 
-    fn next_match(&self, step: isize) {
-        let pages = self.match_pages.borrow();
-        if pages.is_empty() {
+    fn next_match(self: &Rc<Self>, step: isize) {
+        let positions = self.match_positions.borrow();
+        if positions.is_empty() {
+            drop(positions);
+            if !self.search_result.text().is_empty() {
+                return;
+            }
+            self.find();
             return;
         }
         let cursor =
-            (self.match_cursor.get() as isize + step).rem_euclid(pages.len() as isize) as usize;
+            (self.match_cursor.get() as isize + step).rem_euclid(positions.len() as isize) as usize;
+        let (page, number) = positions[cursor];
         self.match_cursor.set(cursor);
-        self.go_to(pages[cursor]);
+        self.search_result
+            .set_label(&format!("{} / {}", cursor + 1, positions.len()));
+        if let (Some(top), Some(&(_, y, _, _))) = (
+            self.page_offset(page),
+            self.matches.borrow().get(page).and_then(|m| m.get(number)),
+        ) {
+            let adjustment = self.scroller.vadjustment();
+            adjustment.set_value(top + y * self.zoom.get() - adjustment.page_size() / 3.0);
+            self.update_page(page);
+        }
+        self.redraw_matches();
     }
 }
 
-fn build(app: &adw::Application) -> Rc<Viewer> {
+fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Viewer>) {
     let title = adw::WindowTitle::new("PDF", "");
-    let header = adw::HeaderBar::builder().title_widget(&title).build();
+    let header = adw::HeaderBar::builder()
+        .title_widget(&title)
+        .css_classes(["aco-titlebar"])
+        .build();
     let open = aco_common::icon_button("document-open-symbolic", "Öffnen (Strg + O)");
     let page_entry = gtk::Entry::builder()
         .width_chars(4)
@@ -269,31 +431,52 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
     let page_count = gtk::Label::builder()
         .css_classes(["dim-label", "numeric"])
         .build();
-    let pager = gtk::Box::builder().spacing(6).build();
+    let prev_page = aco_common::icon_button("go-previous-symbolic", "Vorherige Seite");
+    let next_page = aco_common::icon_button("go-next-symbolic", "Nächste Seite");
+    let pager = gtk::Box::builder()
+        .spacing(4)
+        .css_classes(["pdf-pager"])
+        .build();
+    pager.append(&prev_page);
     pager.append(&page_entry);
     pager.append(&page_count);
+    pager.append(&next_page);
     let zoom_out = aco_common::icon_button("zoom-out-symbolic", "Verkleinern (Strg + −)");
-    let fit = aco_common::icon_button("zoom-fit-best-symbolic", "Seitenbreite (Strg + 0)");
+    let zoom_modes = gio::Menu::new();
+    zoom_modes.append(Some("Seitenbreite"), Some("win.fit"));
+    zoom_modes.append(Some("Ganze Seite"), Some("win.fit-page"));
+    zoom_modes.append(Some("Originalgröße"), Some("win.actual-size"));
+    let fit = gtk::MenuButton::builder()
+        .icon_name("zoom-fit-best-symbolic")
+        .tooltip_text("Seitengröße")
+        .menu_model(&zoom_modes)
+        .build();
     let zoom_in = aco_common::icon_button("zoom-in-symbolic", "Vergrößern (Strg + +)");
     let find_toggle = gtk::ToggleButton::builder()
         .icon_name("system-search-symbolic")
         .tooltip_text("Suchen (Strg + F)")
         .build();
+    let sidebar_toggle = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Seitenübersicht (F9)")
+        .build();
+    header.pack_start(&sidebar_toggle);
     header.pack_start(&open);
-    header.pack_start(&pager);
     header.pack_end(&find_toggle);
-    header.pack_end(&zoom_in);
-    header.pack_end(&fit);
-    header.pack_end(&zoom_out);
 
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Im Dokument suchen")
-        .width_chars(30)
+        .width_chars(16)
+        .hexpand(true)
         .build();
-    let previous = aco_common::icon_button("go-up-symbolic", "Vorheriger Treffer (Shift + Enter)");
-    let next = aco_common::icon_button("go-down-symbolic", "Nächster Treffer (Enter)");
+    let previous = aco_common::icon_button("go-up-symbolic", "Vorheriger Treffer (Umschalt + F3)");
+    let next = aco_common::icon_button("go-down-symbolic", "Nächster Treffer (F3)");
+    let search_result = gtk::Label::builder()
+        .css_classes(["dim-label", "numeric"])
+        .build();
     let search_box = gtk::Box::builder().spacing(6).build();
     search_box.append(&search);
+    search_box.append(&search_result);
     search_box.append(&previous);
     search_box.append(&next);
     let search_bar = gtk::SearchBar::builder()
@@ -311,6 +494,8 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
         .spacing(GAP)
         .margin_top(GAP)
         .margin_bottom(GAP)
+        .margin_start(GAP)
+        .margin_end(GAP)
         .halign(gtk::Align::Center)
         .build();
     let scroller = gtk::ScrolledWindow::builder()
@@ -330,27 +515,110 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
         .child(&empty_open)
         .build();
     let stack = gtk::Stack::new();
+    stack.set_vexpand(true);
     stack.add_named(&empty, Some("empty"));
     stack.add_named(&scroller, Some("document"));
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
+    let page_list = gtk::StringList::new(&[]);
+    let page_selection = gtk::SingleSelection::new(Some(page_list.clone()));
+    let pages = gtk::ListView::builder()
+        .model(&page_selection)
+        .single_click_activate(true)
+        .css_classes(["aco-navigation", "pdf-pages"])
         .build();
-    content.append(&search_bar);
-    content.append(&stack);
+    let rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    rail.add_css_class("aco-rail");
+    rail.append(
+        &gtk::Label::builder()
+            .label("Seiten")
+            .xalign(0.0)
+            .css_classes(["aco-nav-heading"])
+            .build(),
+    );
+    rail.append(
+        &gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&pages)
+            .vexpand(true)
+            .build(),
+    );
+    let split = adw::OverlaySplitView::builder()
+        .sidebar(&rail)
+        .content(&stack)
+        .show_sidebar(false)
+        .min_sidebar_width(130.0)
+        .max_sidebar_width(154.0)
+        .build();
+    split
+        .bind_property("show-sidebar", &sidebar_toggle, "active")
+        .bidirectional()
+        .sync_create()
+        .build();
+    stack
+        .bind_property("visible-child-name", &sidebar_toggle, "sensitive")
+        .transform_to(|_, name: Option<String>| Some(name.as_deref() == Some("document")))
+        .sync_create()
+        .build();
+
+    let zoom_label = gtk::Label::builder()
+        .label("100 %")
+        .css_classes(["numeric"])
+        .build();
+    let zoom = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    zoom.append(&zoom_out);
+    zoom.append(&zoom_label);
+    zoom.append(&zoom_in);
+    zoom.append(&fit);
+    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    tools.add_css_class("aco-commandbar");
+    let space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    space.set_hexpand(true);
+    tools.append(&pager);
+    tools.append(&space);
+    tools.append(&zoom);
+    stack
+        .bind_property("visible-child-name", &tools, "visible")
+        .transform_to(|_, name: Option<String>| Some(name.as_deref() == Some("document")))
+        .sync_create()
+        .build();
+    stack.connect_visible_child_name_notify({
+        let split = split.downgrade();
+        move |stack| {
+            if let Some(split) = split.upgrade() {
+                split.set_show_sidebar(
+                    !split.is_collapsed()
+                        && stack.visible_child_name().as_deref() == Some("document"),
+                );
+            }
+        }
+    });
+
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    view.set_content(Some(&aco_common::toast_overlay(&content)));
+    view.add_top_bar(&tools);
+    view.add_top_bar(&search_bar);
+    view.set_content(Some(&aco_common::toast_overlay(&split)));
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("PDF")
         .default_width(980)
         .default_height(820)
+        .width_request(360)
+        .height_request(360)
+        .css_classes(["aco-workspace"])
         .content(&view)
         .build();
+    let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        640.0,
+        adw::LengthUnit::Sp,
+    ));
+    breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
+    breakpoint.add_setter(&split, "show-sidebar", Some(&false.to_value()));
+    window.add_breakpoint(breakpoint);
 
     let viewer = Rc::new(Viewer {
-        window: window.clone(),
+        window: window.downgrade(),
         title,
         stack,
         scroller: scroller.clone(),
@@ -362,27 +630,59 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
         sizes: RefCell::default(),
         areas: RefCell::default(),
         zoom: Cell::new(1.0),
-        fit_width: Cell::new(true),
-        matches: Rc::default(),
-        match_pages: RefCell::default(),
+        zoom_mode: Cell::new(ZoomMode::Width),
+        zoom_label,
+        fit_scheduled: Cell::new(false),
+        zoom_revision: Cell::default(),
+        offsets: RefCell::default(),
+        page_list,
+        page_selection,
+        matches: RefCell::default(),
+        match_positions: RefCell::default(),
         match_cursor: Cell::new(0),
-        path: RefCell::default(),
+        search_result,
+        search_task: RefCell::default(),
     });
 
+    pages.set_factory(Some(&thumbnails::factory(&viewer)));
+    pages.connect_activate({
+        let viewer = Rc::downgrade(&viewer);
+        move |_, index| {
+            if let Some(viewer) = viewer.upgrade() {
+                viewer.go_to(index as usize);
+            }
+        }
+    });
+    for (button, step) in [(&prev_page, -1), (&next_page, 1)] {
+        button.connect_clicked({
+            let viewer = Rc::downgrade(&viewer);
+            move |_| {
+                if let Some(viewer) = viewer.upgrade() {
+                    let page = viewer.page_selection.selected() as usize;
+                    viewer.go_to(page.saturating_add_signed(step));
+                }
+            }
+        });
+    }
+
     let open_dialog = Rc::new({
-        let viewer = viewer.clone();
+        let viewer = Rc::downgrade(&viewer);
+        let app = app.clone();
         move || {
-            let v = viewer.clone();
-            aco_common::open_files(
-                &viewer.window,
-                "PDF öffnen",
-                &["application/pdf"],
-                move |files| {
-                    if let Some(path) = files.first().and_then(|f| f.path()) {
-                        v.open(&path, None);
-                    }
-                },
-            );
+            let Some(window) = viewer.upgrade().and_then(|v| v.window.upgrade()) else {
+                return;
+            };
+            let viewer = viewer.clone();
+            let app = app.clone();
+            aco_common::open_files(&window, "PDF öffnen", &["application/pdf"], move |files| {
+                let mut paths = files.iter().filter_map(|f| f.path());
+                if let (Some(path), Some(viewer)) = (paths.next(), viewer.upgrade()) {
+                    viewer.open(&path, None);
+                }
+                for path in paths {
+                    present(&app, Some(&path));
+                }
+            });
         }
     });
     for button in [&open, &empty_open] {
@@ -397,41 +697,41 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
         let v = viewer.clone();
         move |_| v.zoom_by(-1)
     });
-    fit.connect_clicked({
-        let v = viewer.clone();
-        move |_| v.set_fit_width()
-    });
     page_entry.connect_activate({
-        let v = viewer.clone();
+        let v = Rc::downgrade(&viewer);
         move |entry| {
+            let Some(v) = v.upgrade() else { return };
             if let Ok(n) = entry.text().trim().parse::<usize>() {
                 v.go_to(n.saturating_sub(1));
             }
+            entry.set_text(&(v.page_selection.selected() + 1).to_string());
+            v.scroller.grab_focus();
         }
     });
     scroller.vadjustment().connect_value_changed({
         let v = Rc::downgrade(&viewer);
-        move |_| {
+        move |adjustment| {
             if let Some(v) = v.upgrade() {
-                if !v.page_entry.has_focus() {
-                    v.page_entry.set_text(&(v.current_page() + 1).to_string());
-                }
+                let y = adjustment.value() + adjustment.page_size() / 3.0;
+                v.update_page(v.page_at(y));
             }
         }
     });
     search.connect_activate({
-        let v = viewer.clone();
+        let v = Rc::downgrade(&viewer);
         move |_| {
-            if v.match_pages.borrow().is_empty() {
-                v.find();
-            } else {
+            if let Some(v) = v.upgrade() {
                 v.next_match(1);
             }
         }
     });
-    search.connect_search_changed({
-        let v = viewer.clone();
-        move |_| v.match_pages.borrow_mut().clear()
+    search.connect_changed({
+        let v = Rc::downgrade(&viewer);
+        move |_| {
+            if let Some(v) = v.upgrade() {
+                v.clear_search();
+            }
+        }
     });
     next.connect_clicked({
         let v = viewer.clone();
@@ -445,27 +745,28 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
     // Ctrl + wheel zooms; a resized window keeps fitting the width.
     let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     wheel.connect_scroll({
-        let v = viewer.clone();
+        let v = Rc::downgrade(&viewer);
         move |c, _, dy| {
             if c.current_event_state()
                 .contains(gdk::ModifierType::CONTROL_MASK)
             {
-                v.zoom_by(if dy < 0.0 { 1 } else { -1 });
+                if let Some(v) = v.upgrade() {
+                    v.zoom_by(if dy < 0.0 { 1 } else { -1 });
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         }
     });
     scroller.add_controller(wheel);
-    window.connect_default_width_notify({
-        let v = viewer.clone();
-        move |_| {
-            if v.fit_width.get() && v.document.borrow().is_some() {
-                let v = v.clone();
-                glib::idle_add_local_once(move || v.set_fit_width());
+    for adjustment in [scroller.hadjustment(), scroller.vadjustment()] {
+        let v = Rc::downgrade(&viewer);
+        adjustment.connect_page_size_notify(move |_| {
+            if let Some(v) = v.upgrade() {
+                v.schedule_fit();
             }
-        }
-    });
+        });
+    }
 
     let drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
     drop.connect_drop({
@@ -479,6 +780,17 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
         }
     });
     window.add_controller(drop);
+    window.connect_close_request({
+        let v = Rc::downgrade(&viewer);
+        move |_| {
+            if let Some(v) = v.upgrade() {
+                if let Some(task) = v.search_task.take() {
+                    task.remove();
+                }
+            }
+            glib::Propagation::Proceed
+        }
+    });
 
     aco_common::action(app, &window, "open", &["<Primary>o"], {
         let o = open_dialog.clone();
@@ -502,20 +814,47 @@ fn build(app: &adw::Application) -> Rc<Viewer> {
         let v = viewer.clone();
         move || v.zoom_by(-1)
     });
-    aco_common::action(app, &window, "fit", &["<Primary>0"], {
+    for (action, keys, mode) in [
+        ("fit", &["<Primary>0"][..], ZoomMode::Width),
+        ("fit-page", &["<Primary>9"][..], ZoomMode::Page),
+        ("actual-size", &["<Primary>1"][..], ZoomMode::Manual),
+    ] {
         let v = viewer.clone();
-        move || v.set_fit_width()
+        aco_common::action(app, &window, action, keys, move || {
+            v.set_zoom_mode(mode);
+            if mode == ZoomMode::Manual {
+                v.set_zoom(1.0);
+            }
+        });
+    }
+    for (action, key, step) in [("next-match", "F3", 1), ("previous-match", "<Shift>F3", -1)] {
+        let v = viewer.clone();
+        aco_common::action(app, &window, action, &[key], move || v.next_match(step));
+    }
+    aco_common::action(app, &window, "pages", &["F9"], move || {
+        if sidebar_toggle.is_sensitive() {
+            sidebar_toggle.set_active(!sidebar_toggle.is_active());
+        }
     });
-    viewer
+    (window, viewer)
+}
+
+fn present(app: &adw::Application, path: Option<&Path>) {
+    let (window, viewer) = build(app);
+    if let Some(path) = path {
+        viewer.open(path, None);
+    }
+    window.present();
 }
 
 fn main() -> glib::ExitCode {
     aco_common::run("org.aco.Pdf", false, |app, files| {
         aco_common::style(CSS);
-        let viewer = build(app);
-        if let Some(path) = files.first().and_then(|f| f.path()) {
-            viewer.open(&path, None);
+        if files.is_empty() {
+            present(app, None);
         }
-        viewer.window.present();
+        for path in files.iter().filter_map(|file| file.path()) {
+            present(app, Some(&path));
+        }
     })
 }
