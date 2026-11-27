@@ -1,10 +1,19 @@
 # ACO PDF (`aco-pdf`)
 
-A quiet PDF viewer: pages drawn by poppler (through a small, safe wrapper of its C API) as white sheets in one column, zoom and page width, go to page, search with highlighted matches, password-protected files.
+A PDF viewer with a scrolling document, a page thumbnail sidebar and support for password-protected files.
+Jump by page number, with the navigation buttons or by selecting a thumbnail. Search counts and highlights
+individual matches, including multiple matches on the same page.
+
+| Shortcut | Action |
+| --- | --- |
+| F9 | Toggle page thumbnails |
+| Ctrl+0 / Ctrl+9 / Ctrl+1 | Fit width / fit page / original size |
+| Ctrl+F, Enter | Find text |
+| F3 / Shift+F3 | Next / previous match |
 
 Native app in Rust with GTK 4 and libadwaita: it follows the ACO theme (profile, light/dark, accent) through
-aco-gtk4 without code of its own, starts on demand and keeps nothing in the background. Shared parts (app start,
-dialogs, the GStreamer player) come from [aco-common](https://github.com/Akademie-Olympia/aco-common).
+aco-gtk4 without code of its own, starts on demand and keeps nothing in the background. Shared parts (app start and
+dialogs) come from [aco-common](https://github.com/Akademie-Olympia/aco-common).
 
 
 ```bash
